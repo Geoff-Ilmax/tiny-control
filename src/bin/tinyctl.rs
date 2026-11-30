@@ -33,11 +33,12 @@ CAMERAS
     selected              Print the selected camera's id
     alias <CAMERA> <name> Name a camera (letters, digits, - and _)
     alias <CAMERA> --clear
+    notify [on|off]       Desktop notifications from tiny-remote (off by default)
 
 POWER
     sleep                 Put the camera to sleep (LED off, gimbal parks)
     wake                  Wake the camera (LED on, gimbal lifts)
-    auto                  Wake during video or microphone use; release when idle
+    auto                  Stop auto-sleep during video or microphone use (does not wake)
     toggle                Sleep if awake, wake if asleep
 
 INFO
@@ -62,6 +63,8 @@ GIMBAL
     pan <deg>             Absolute pan  (range depends on the model; see `status`)
     tilt <deg>            Absolute tilt (range depends on the model; see `status`)
     zoom <0..100>         Absolute zoom
+    pan|tilt by <deg>     Relative move from the last commanded angle (clamped)
+    zoom by <steps>       Relative zoom (clamped to 0..100)
     preset list           The camera's 3 preset slots and its power-on position
     preset recall <1|2|3> Move to an on-camera preset (shared with OBSBOT Center)
     preset power-on <1|2|3>  Make that preset (position + Additional settings) the
@@ -183,6 +186,25 @@ fn run(mut args: Vec<String>) -> Result<()> {
             return Ok(());
         }
         "alias" => return cmd_alias(&o, &rest),
+        // Global: whether tiny-remote shows desktop notifications.
+        "notify" => {
+            return match rest.first() {
+                None => {
+                    let on = config::notifications_enabled();
+                    if o.json {
+                        println!("{{\"notifications\":{on}}}");
+                    } else {
+                        println!("{}", if on { "on" } else { "off" });
+                    }
+                    Ok(())
+                }
+                Some(_) => {
+                    let on = need_on_off(&rest, "notify")?;
+                    let _lock = config::PolicyLock::acquire()?;
+                    config::save_global("notifications", if on { "true" } else { "false" })
+                }
+            };
+        }
         _ => {}
     }
 
@@ -324,6 +346,40 @@ fn run_one(cam: &Cam, cmd: &str, rest: &[String], json: bool) -> Result<()> {
         "info" => cmd_info(cam, open()?, json),
         "track" => cmd_track(id, open()?, rest),
         "recenter" | "park" | "home" => open()?.recenter(),
+        // `pan|tilt|zoom by <delta>` moves relative to the last commanded
+        // position and clamps at the camera's limits (for remotes / hotkeys).
+        "pan" | "tilt" if rest.first().map(String::as_str) == Some("by") => {
+            let d = need_finite(&rest[1..], "degrees")?;
+            let dev = open()?;
+            // Start from where the gimbal really is when the model reports
+            // it (after tracking, presets or speed moves the UVC readback
+            // is stale); otherwise from the last commanded angle.
+            let (pan, tilt) = match dev.live_gimbal() {
+                Ok(live) => live,
+                Err(_) => {
+                    let s = dev.status()?;
+                    (s.pan_deg, s.tilt_deg)
+                }
+            };
+            let (cid, cur) = if cmd == "pan" {
+                (controls::CID_PAN_ABSOLUTE, pan)
+            } else {
+                (controls::CID_TILT_ABSOLUTE, tilt)
+            };
+            let (lo, hi) = dev.gimbal_range_deg(cid);
+            let target = (cur + d).clamp(lo, hi);
+            if cmd == "pan" {
+                dev.set_pan_deg(target)
+            } else {
+                dev.set_tilt_deg(target)
+            }
+        }
+        "zoom" if rest.first().map(String::as_str) == Some("by") => {
+            let d = need_i32(&rest[1..], "zoom steps")?;
+            let dev = open()?;
+            let z = (dev.status()?.zoom + d).clamp(0, 100);
+            dev.set_zoom(z)
+        }
         "pan" => {
             let d = need_finite(rest, "pan degrees")?;
             open()?.set_pan_deg(d)
@@ -696,7 +752,12 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn cmd_status(cam: &Cam, dev: &Device, json: bool, raw: bool) -> Result<()> {
-    let s = dev.status()?;
+    let mut s = dev.status()?;
+    // Report where the gimbal really is when the model can tell us.
+    if let Ok((pan, tilt)) = dev.live_gimbal() {
+        s.pan_deg = pan;
+        s.tilt_deg = tilt;
+    }
     if raw && !json {
         println!("camera      : {} ({})", cam.label(), cam.info.model.name);
         for (i, row) in s.raw.chunks(16).enumerate() {
@@ -713,7 +774,8 @@ fn cmd_status(cam: &Cam, dev: &Device, json: bool, raw: bool) -> Result<()> {
              \"auto_wb\":{},\"wb_temp\":{},\"pan_deg\":{:.1},\"tilt_deg\":{:.1},\
              \"zoom\":{},\"auto_exposure\":{},\"auto_sleep_seconds\":{},\"power_policy\":\"{}\",\
              \"desired_tracking\":\"{}\",\"pan_range\":[{:.0},{:.0}],\"tilt_range\":[{:.0},{:.0}],\
-             \"track_speed\":{},\"fov\":\"{}\",\"face_ae\":{},\"ui\":{},\"image\":{}{}}}",
+             \"track_speed\":{},\"fov\":\"{}\",\"face_ae\":{},\"ui\":{},\"image\":{},\
+             \"notifications\":{}{}}}",
             json_camera(cam),
             s.asleep,
             json_str(s.tracking.label()),
@@ -737,6 +799,7 @@ fn cmd_status(cam: &Cam, dev: &Device, json: bool, raw: bool) -> Result<()> {
             s.face_ae,
             ui_json(&cam.id),
             image_json(dev),
+            config::notifications_enabled(),
             if raw {
                 format!(",\"raw\":\"{}\"", hex(&s.raw))
             } else {

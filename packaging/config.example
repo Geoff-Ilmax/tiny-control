@@ -13,8 +13,9 @@
 wb_temp = 4000
 
 # Persistent intent, updated by tinyctl and reloaded by the guard every second.
-# auto: wake for video OR microphone capture. awake: keep awake until sleep.
-# sleep: explicit privacy choice, overrides active calls until wake/auto.
+# The guard never wakes or sleeps a camera; this sets when it disables the
+# firmware auto-sleep timer. auto: during video OR microphone capture.
+# awake: always (after `tinyctl wake`). sleep: never (after `tinyctl sleep`).
 power = auto
 tracking = off
 auto_wb = false

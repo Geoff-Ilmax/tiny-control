@@ -29,6 +29,7 @@ is another good Tiny 2 tool.
 | **White balance** | `wb temp <K>` / `wb auto` | Manual color temperature, quirk-safe |
 | **HDR / FOV / exposure** | `hdr`, `fov`, `exposure` | |
 | **Status** | `status` / `info` | Reads state without waking the camera |
+| **OBSBOT remote** | `tiny-remote` | The Tiny Smart Remote drives the selected camera; buttons 1–4 switch cameras |
 | **Settings guard** | `tiny-guard` | One daemon for all cameras; protects audio-only calls |
 
 ## Supported models
@@ -195,17 +196,22 @@ for the full command list.
 `tinyctl` saves each camera's choices in its own `[camera <serial>]` section of
 `~/.config/tiny-control/config` (see [`packaging/config.example`](packaging/config.example));
 keys outside a section are defaults for every camera. `tiny-guard` reconciles
-**every connected camera** every second — power, tracking, HDR and white
-balance — and reloads changes without a restart. Hot-plugged cameras are picked
+**every connected camera** every second — tracking, HDR and white balance —
+and reloads changes without a restart. Hot-plugged cameras are picked
 up automatically. CLI and guard operations share a lock so they cannot
 overwrite one another mid-command. Commands check camera readback and report
 failures; a saved setting remains pending if firmware rejects it, and the guard
 retries.
 
-- `wake`: disable firmware auto-sleep and stay awake until Sleep/Auto.
-- `sleep`: explicit sleep overrides active calls and firmware wake attempts.
-- `auto`: wake when an app uses that camera's video **or its microphone**;
-  release the keep-awake descriptor when idle. This is the default.
+- **The guard never wakes or sleeps a camera.** Sleep state is whatever was
+  last set — by `tinyctl`, the remote, OBSBOT Center or the camera itself —
+  and the guard leaves it alone. While a camera is asleep, its other saved
+  settings wait and are applied once it is awake again.
+- `wake` / `sleep` act on the camera once. After `wake`, the guard keeps the
+  firmware auto-sleep timer disabled so the camera does not doze off by itself.
+- `auto`: keep the firmware auto-sleep timer disabled while an app uses that
+  camera's video **or its microphone**; release the descriptor when idle.
+  This is the default.
 - `track off`: tracking stays off during use even if firmware changes it.
 - `wb auto`: auto WB stays selected; the guard does not fight it.
 
@@ -215,9 +221,9 @@ activity from procfs; it does not record or start video capture.
 
 The firmware auto-sleep timer is separate from USB autosuspend: microphone
 capture and an open control descriptor do not prevent its countdown. Whenever
-Awake or an active Auto call requires a camera awake, the guard sets the timer
-to zero and verifies readback. On models where this timer is untested, a
-failure is reported once as a warning and the camera is still woken.
+Awake or an active Auto call applies, the guard sets the timer to zero and
+verifies readback. On models where this timer is untested, a failure is
+reported once as a warning.
 `tinyctl -c <camera> status --json` reports `auto_sleep_seconds`.
 
 Defaults are tracking off and manual WB at 4000K. HDR remains unmanaged until
@@ -246,6 +252,36 @@ pactl set-default-source obsbot_calls
 To undo: select the original microphone and run
 `systemctl --user disable --now tiny-audio.service`. Tuning notes are in the
 comments of [`packaging/pipewire/tiny-audio.conf`](packaging/pipewire/tiny-audio.conf).
+
+## OBSBOT Tiny Smart Remote
+
+The remote's USB dongle (`1106:b106`) works without OBSBOT Center. It is a
+plain keyboard that sends a Ctrl+Alt shortcut per button; `tiny-remote` (a
+per-user service; `install.sh` asks whether to enable it, defaulting to yes
+when the dongle is plugged in, or pass `--remote` / `--no-remote`) reads it and runs the matching
+`tinyctl` command on the **selected** camera — the same one the bar widget
+and keybindings use. It grabs the dongle, so those shortcuts don't also reach
+other apps (Ctrl+Alt+T would otherwise open a terminal on many desktops).
+
+| Button | Action |
+|---|---|
+| Power | sleep / wake |
+| Track | AI tracking on / off |
+| Close-up, Hand, Whiteboard, Desk | switch to that mode; press again for tracking off |
+| ▲ ▼ ◀ ▶ | tap: one 5° step (1° with the camera's Fine control); hold: smooth move until released (30°/s, 8°/s with Fine control). Honours Swap left/right and Swap up/down |
+| Center | recenter |
+| Zoom − / + | zoom out / in |
+| P1 P2 P3 | recall that on-camera preset (with its settings) |
+| 1 2 3 4 | select camera 1–4 (order of `tinyctl list`) |
+
+The udev rule (`sudo ./packaging/install-root.sh`, then replug the dongle)
+gives your login session access to it. Check it with
+`systemctl --user status tiny-remote`; `tiny-remote --dry-run --no-grab` in a
+terminal prints the command each button would run instead of running it.
+Tiny 3 limits still apply (no Close-up there). Desktop notifications from
+the remote (mode changes, presets, errors) are **off** by default; turn them on
+with `tinyctl notify on` or the bar widget's switch. Errors always go to
+`journalctl --user -u tiny-remote`.
 
 ## Omarchy / Hyprland integration
 

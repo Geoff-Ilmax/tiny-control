@@ -1,8 +1,9 @@
 //! tiny-guard — one daemon for every connected camera. Each tick it
-//! reconciles each camera with that camera's saved settings (power, tracking,
-//! HDR, white balance) and keeps a camera awake while its video node or its own
-//! microphone is in use. Cameras are found by sysfs on every tick, so hot-plug
-//! needs no restart.
+//! reconciles each camera with that camera's saved settings (tracking, HDR,
+//! white balance) and, while its video node or its own microphone is in use,
+//! stops the firmware auto-sleep timer. It never wakes or sleeps a camera:
+//! sleep state is whatever the user last set, from tinyctl or anywhere else.
+//! Cameras are found by sysfs on every tick, so hot-plug needs no restart.
 use std::collections::HashMap;
 use std::time::Duration;
 use tiny_control::{
@@ -17,8 +18,9 @@ const HELP: &str = "\
 tiny-guard [--camera SEL] [--temp KELVIN]
 tiny-guard --device PATH --once [--temp KELVIN]
 
-Enforces each camera's saved tracking, HDR, WB and power, and keeps a camera
-awake while its video or microphone is in use. Manages every connected OBSBOT
+Enforces each camera's saved tracking, HDR and WB, and disables the firmware
+auto-sleep timer while its video or microphone is in use. Never wakes or sleeps
+a camera; settings wait while it is asleep. Manages every connected OBSBOT
 camera unless --camera (alias, serial or USB port) limits it to one.
 --once pins WB on one device and exits (cold-plug behavior).";
 
@@ -171,9 +173,8 @@ fn reconcile(
         st.held = None;
     }
     let changed = st.last_config.as_ref() != Some(&config);
-    // No device descriptor while idle. Explicit sleep still reconciles
-    // periodically so a voice command cannot override a privacy choice.
-    if !keep_awake && !active && !changed && config.power != "sleep" {
+    // No device descriptor while idle.
+    if !keep_awake && !active && !changed {
         return Ok(());
     }
     let temporary;
@@ -186,7 +187,7 @@ fn reconcile(
         temporary = Device::open_camera(cam)?;
         &temporary
     };
-    let mut status = dev.status()?;
+    let status = dev.status()?;
     // Prevent timed sleep before it happens. Reactively waking the camera
     // every time this timer fires causes visible power cycling. Recheck on
     // every active tick to cover firmware/app/replug resets.
@@ -203,14 +204,12 @@ fn reconcile(
             Err(e) => return Err(e),
         }
     }
-    if config.power == "sleep" && !status.asleep {
-        dev.sleep()?;
-        eprintln!("tiny-guard: [{id}] restored requested sleep");
-    } else if keep_awake && status.asleep {
-        dev.wake()?;
-        std::thread::sleep(Duration::from_millis(300));
-        status = dev.status()?;
-        eprintln!("tiny-guard: [{id}] restored awake for requested power / active call");
+    // Sleep state belongs to the user (tinyctl, the remote, OBSBOT Center,
+    // the camera's own button): the guard never wakes or sleeps a camera. A
+    // sleeping camera acknowledges settings and ignores them, so leave the
+    // rest pending (last_config unset) until it is awake again.
+    if status.asleep {
+        return Ok(());
     }
     // A saved mode this model cannot do (e.g. a framing mode on a Tiny 3)
     // must not block reconciling everything else: report once, skip it.
@@ -245,8 +244,11 @@ fn reconcile(
     // Verify vendor SETs as well as UVC controls. A successful ioctl only
     // means transport success, not that firmware applied it.
     let actual = dev.status()?;
-    if (keep_awake && (actual.asleep || (!st.timer_unsupported && actual.auto_sleep_seconds != 0)))
-        || (config.power == "sleep" && !actual.asleep)
+    // Put to sleep mid-tick: nothing to verify until it wakes.
+    if actual.asleep {
+        return Ok(());
+    }
+    if (keep_awake && !st.timer_unsupported && actual.auto_sleep_seconds != 0)
         || (tracking_ok && actual.tracking != config.tracking)
         || config.hdr.is_some_and(|h| h != actual.hdr)
         || actual.auto_wb != config.auto_wb
