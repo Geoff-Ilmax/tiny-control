@@ -33,24 +33,61 @@ const CMD_GET_SN: u16 = 0x18C8;
 const CMD_GET_UUID: u16 = 0x1808;
 // On-camera presets and boot pose (AI receiver). Decoded by lxman/obsbot-mcp
 // on the Tiny 2; see PROTOCOL.md "On-camera presets".
+//
+// Every write below is sent exactly as OBSBOT Center sends it, as captured
+// from Center over USB on a Tiny 2 and a Tiny 3 (see PROTOCOL.md, "Preset
+// writes as OBSBOT Center sends them"). The two models use different
+// record layouts for the same commands.
 const CMD_PRESET_ADD: u16 = 0x3944;
 const CMD_PRESET_DELETE: u16 = 0x3984;
 const CMD_PRESET_TRIG: u16 = 0x39C4;
-const CMD_PRESET_UPDATE: u16 = 0x3E04;
-const CMD_BOOT_POS_SET: u16 = 0x3844;
+/// `AI_SET_PRESET_UPDATE_ONLY`: Center's "update preset" on the Tiny 2, and
+/// the pose half of a settings save on both models.
+const CMD_PRESET_UPDATE_ONLY: u16 = 0x3E04;
+/// `AI_GET_GIMBAL_PRESET_ID_VALUE`: a slot's stored pose record (request:
+/// u32 slot on the Tiny 2, u32 slot + one 0 byte on the Tiny 3).
+const CMD_PRESET_VALUE_GET: u16 = 0x3A44;
+/// Set a slot's name: u32 slot + ASCII, both models.
+const CMD_PRESET_NAME_SET: u16 = 0x3A84;
+/// Tiny 3: occupied slots (u8 each, in save order) and a slot's name.
+const CMD_T3_PRESET_LIST: u16 = 0x3D04;
+const CMD_T3_PRESET_NAME: u16 = 0x3CC4;
+/// `AI_SET_PRESETS_ACTIONS`: u32 slot + the 40-byte settings record.
+const CMD_PRESET_ACTIONS_SET: u16 = 0x3D84;
+/// Center's "As Initial State" pose write, both models (not 0x3844).
+const CMD_BOOT_PRESET_SET: u16 = 0x3EC4;
 const CMD_BOOT_POS_GET: u16 = 0x3884;
 const CMD_BOOT_POS_RST: u16 = 0x38C4;
 const CMD_PRESET_ACTIONS_GET: u16 = 0x3DC4;
 const CMD_BOOT_ACTIONS_GET: u16 = 0x3E84;
 const CMD_BOOT_ACTIONS_SET: u16 = 0x3E44;
-// Flat (non-framed) XU selectors that expose the preset store.
+/// Tiny 3 "OPA" records (two per preset, sub-index 0 and 1; contents not
+/// decoded). Read: u32 slot + u32 sub. Power-on copy: u8 sub + 39 bytes.
+const CMD_PRESET_OPA_GET: u16 = 0x1D04;
+const CMD_BOOT_OPA_GET: u16 = 0x1C44;
+const CMD_BOOT_OPA_SET: u16 = 0x1C84;
+/// Live zoom ratio (f32), both models.
+const CMD_ZOOM_RATIO_GET: u16 = 0x6804;
+/// Live gimbal state: i16 deci-degrees; pitch at 8, yaw at 10 (the values
+/// OBSBOT Center stores in a preset). Same layout on the Tiny 2 and Tiny 3.
+const CMD_GIM_STATE: u16 = 0x6604;
+// Flat (non-framed) XU selectors that expose the preset store (Tiny 2).
 const SEL_PRESET_LIST: u8 = 0x0C;
 const SEL_PRESET_ENTRY: u8 = 0x0D;
 
+/// The settings record Center writes to a Tiny 2 slot when it deletes the
+/// preset ("nothing set").
+const TINY2_UNSET_ACTIONS: [u8; 40] = [
+    0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x80, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
 /// Writes to the camera's preset store and power-on record are DISABLED.
 /// A Tiny 2 began dropping contrast, saturation and sharpness to zero in
-/// Desk mode (on Windows too) while these writes were being tested, so they
-/// stay off until the cause is understood. Reading and recall still work.
+/// Desk mode (on Windows too) while these writes were being tested. The
+/// writes now follow OBSBOT Center byte for byte, but stay off until each is
+/// replay-tested on hardware. Reading and recall still work.
 const PRESET_WRITES_DISABLED: bool = true;
 
 fn preset_writes_allowed() -> Result<()> {
@@ -354,7 +391,9 @@ impl PresetActions {
         };
         let iso_step = |i: u8| (1..=8).contains(&i).then(|| 100u32 << (i - 1));
         let temp = u16::from_le_bytes([raw[14], raw[15]]);
-        let image = raw[16] == 1;
+        // Image values are present when they are not 0xff. Byte 16 is not an
+        // "image set" flag: Center saved contrast..hue 46/47/48/49 with
+        // byte 16 = 0 (Set5, 2026-11-23).
         Some(PresetActions {
             tracking,
             tracking_raw: raw[0],
@@ -374,10 +413,10 @@ impl PresetActions {
             .then_some(temp as i32),
             blur: flag(raw[17]),
             blur_level: (raw[17] == 1).then_some(raw[19]),
-            contrast: pct(raw[20]).filter(|_| image),
-            saturation: pct(raw[21]).filter(|_| image),
-            sharpness: pct(raw[22]).filter(|_| image),
-            hue: pct(raw[23]).filter(|_| image),
+            contrast: pct(raw[20]),
+            saturation: pct(raw[21]),
+            sharpness: pct(raw[22]),
+            hue: pct(raw[23]),
             speed_name: human
                 .then(|| match raw[1] {
                     5 => Some("slow"),
@@ -466,8 +505,11 @@ fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn pose_payload(prefix: u32, p: &Pose, trailer: f32) -> Vec<u8> {
-    let mut v = prefix.to_le_bytes().to_vec();
+/// Tiny 2 pose record (24 bytes): u32 slot, f32 pan, tilt, roll (0), zoom,
+/// then a trailer — `-1000.0` for ADD / UPDATE_ONLY, `0.0` in stored and
+/// power-on records. Byte-identical to OBSBOT Center's 0x3E04.
+fn pose_record_tiny2(slot_idx: u32, p: &Pose, trailer: f32) -> Vec<u8> {
+    let mut v = slot_idx.to_le_bytes().to_vec();
     for f in [
         p.pan_deg as f32,
         p.tilt_deg as f32,
@@ -478,6 +520,102 @@ fn pose_payload(prefix: u32, p: &Pose, trailer: f32) -> Vec<u8> {
         v.extend_from_slice(&f.to_le_bytes());
     }
     v
+}
+
+/// GIM_STATE deci-degrees to degrees the way OBSBOT Center converts them
+/// (`i16 as f32 * 0.1f32`), so a Tiny 2 f32 record matches Center's to the
+/// last bit (5.2 is stored as 5.2000003, not the nearest float to 5.2).
+fn deci_degrees(v: i16) -> f64 {
+    (v as f32 * 0.1f32) as f64
+}
+
+/// Which box Center writes into a Tiny 3 pose record. The camera recomputes
+/// the box from the zoom (it always reads back centred on 50, width ≈
+/// 100/zoom), so this only matters for matching Center byte for byte.
+#[derive(Clone, Copy)]
+enum Tiny3Box {
+    /// ADD: centred on 50, half-width `25000 / zoom100` rounded down.
+    Add,
+    /// "As Initial State": origin 0, width `10000 / zoom100` rounded.
+    PowerOn,
+}
+
+/// Tiny 3 pose record (24 bytes): u32 slot, i16 pan × 100, i16 tilt × 100,
+/// i16 roll (0), u16 zoom × 100, i16 box x0, y0, x1, y1, u32 0.
+fn pose_record_tiny3(slot_idx: u32, p: &Pose, bx: Tiny3Box) -> Vec<u8> {
+    let zoom100 = (p.zoom_ratio * 100.0).round().clamp(100.0, 1000.0) as i32;
+    let (lo, hi) = match bx {
+        Tiny3Box::Add => {
+            let half = 25000 / zoom100;
+            (50 - half, 50 + half)
+        }
+        Tiny3Box::PowerOn => (0, (10000.0 / zoom100 as f64).round() as i32),
+    };
+    let mut v = slot_idx.to_le_bytes().to_vec();
+    for x in [
+        (p.pan_deg * 100.0).round() as i16,
+        (p.tilt_deg * 100.0).round() as i16,
+        0,
+    ] {
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    v.extend_from_slice(&(zoom100 as u16).to_le_bytes());
+    for x in [lo, lo, hi, hi] {
+        v.extend_from_slice(&(x as i16).to_le_bytes());
+    }
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v
+}
+
+/// Decode a stored pose record (the 0x3A44 reply) for `family`.
+fn decode_pose_record(family: Family, r: &[u8]) -> Option<Pose> {
+    if r.len() < 24 {
+        return None;
+    }
+    Some(match family {
+        Family::Tiny3 => {
+            let i16_at = |o: usize| i16::from_le_bytes([r[o], r[o + 1]]) as f64 / 100.0;
+            Pose {
+                pan_deg: i16_at(4),
+                tilt_deg: i16_at(6),
+                zoom_ratio: u16::from_le_bytes([r[10], r[11]]) as f64 / 100.0,
+            }
+        }
+        _ => {
+            let f = |o: usize| f32::from_le_bytes(r[o..o + 4].try_into().unwrap()) as f64;
+            Pose {
+                pan_deg: f(4),
+                tilt_deg: f(8),
+                zoom_ratio: f(16),
+            }
+        }
+    })
+}
+
+/// The request 0x3A44 needs: the Tiny 3 only answers with one extra 0 byte.
+fn pose_request(family: Family, slot_idx: u32) -> Vec<u8> {
+    let mut v = slot_idx.to_le_bytes().to_vec();
+    if family == Family::Tiny3 {
+        v.push(0);
+    }
+    v
+}
+
+/// `0x3A84` payload: u32 slot + the name's ASCII bytes (no terminator).
+fn name_payload(slot_idx: u32, name: &str) -> Vec<u8> {
+    let mut v = slot_idx.to_le_bytes().to_vec();
+    v.extend_from_slice(name.as_bytes());
+    v
+}
+
+/// A preset name as both models accept it (`0x3A84`).
+fn check_preset_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 24 || !name.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return Err(Error::Usage(
+            "a preset name is 1-24 plain ASCII characters".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn check_slot(slot: u8) -> Result<u32> {
@@ -696,16 +834,7 @@ impl Device {
     pub fn presets(&self) -> Result<Vec<PresetSlot>> {
         self.model.require(Feature::PresetRecall)?;
         if self.model.family == Family::Tiny3 {
-            // The Tiny 3 publishes no preset list or positions, but its
-            // settings record only answers for slots that hold a preset.
-            return Ok((1..=PRESET_SLOTS)
-                .map(|slot| PresetSlot {
-                    slot,
-                    occupied: self.preset_actions(slot).is_ok(),
-                    pose: None,
-                    name: None,
-                })
-                .collect());
+            return self.presets_tiny3();
         }
         let list = self.fd.xu_get(XU_UNIT, SEL_PRESET_LIST)?;
         let count = list[0];
@@ -744,20 +873,82 @@ impl Device {
         Ok(self.presets()?.swap_remove(slot as usize - 1))
     }
 
-    /// The gimbal's current pose: pan/tilt from the UVC controls, zoom mapped
-    /// from UVC zoom (min..max) onto the camera's 1.0..2.0 ratio.
+    /// Tiny 3 preset store, read the way OBSBOT Center reads it: `0x3D04`
+    /// lists occupied slots (0-based, in the order they were saved), then
+    /// each slot's name (`0x3CC4`) and pose record (`0x3A44` + 5-byte request).
+    fn presets_tiny3(&self) -> Result<Vec<PresetSlot>> {
+        let list = self.transact_get(RCV_AI, CMD_T3_PRESET_LIST, "on-camera preset list")?;
+        let mut slots: Vec<PresetSlot> = (1..=PRESET_SLOTS)
+            .map(|slot| PresetSlot {
+                slot,
+                occupied: false,
+                pose: None,
+                name: None,
+            })
+            .collect();
+        for &idx in list.payload.iter().filter(|&&i| i < PRESET_SLOTS) {
+            let s = &mut slots[idx as usize];
+            s.occupied = true;
+            s.pose = self
+                .pose_record(idx as u32)
+                .ok()
+                .and_then(|r| decode_pose_record(Family::Tiny3, &r));
+            s.name = self
+                .transact_get_with(
+                    RCV_AI,
+                    CMD_T3_PRESET_NAME,
+                    &(idx as u32).to_le_bytes(),
+                    "preset name",
+                )
+                .ok()
+                .map(|r| {
+                    String::from_utf8_lossy(&r.payload)
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_string()
+                })
+                .filter(|n| !n.is_empty());
+        }
+        Ok(slots)
+    }
+
+    /// A slot's stored pose record exactly as the camera returns it
+    /// (`AI_GET_GIMBAL_PRESET_ID_VALUE`); errors for an empty slot.
+    fn pose_record(&self, slot_idx: u32) -> Result<Vec<u8>> {
+        let r = self.transact_get_with(
+            RCV_AI,
+            CMD_PRESET_VALUE_GET,
+            &pose_request(self.model.family, slot_idx),
+            "preset position",
+        )?;
+        if r.payload.len() < 24 {
+            return Err(Error::NoReply("preset position"));
+        }
+        Ok(r.payload)
+    }
+
+    /// The gimbal's current pose as the camera reports it, the way OBSBOT
+    /// Center reads it before saving: pan = GIM_STATE i16@10, tilt = i16@8
+    /// (deci-degrees, the camera's own sign — the one stored in presets), zoom
+    /// from `0x6804`. Not the UVC controls, which uvcvideo caches from the
+    /// last host write and so go stale after the camera moves itself.
     pub fn current_pose(&self) -> Result<Pose> {
-        let pan = self.fd.get_ctrl(controls::CID_PAN_ABSOLUTE)?;
-        let tilt = self.fd.get_ctrl(controls::CID_TILT_ABSOLUTE)?;
-        let zoom = self.fd.get_ctrl(controls::CID_ZOOM_ABSOLUTE)?;
-        let (zmin, zmax) = match self.fd.query_ctrl(controls::CID_ZOOM_ABSOLUTE) {
-            Ok(r) if r.max > r.min => (r.min, r.max),
-            _ => (0, 100),
-        };
+        let g = self.transact_get(RCV_AI, CMD_GIM_STATE, "gimbal state")?;
+        if g.payload.len() < 12 {
+            return Err(Error::NoReply("gimbal state"));
+        }
+        let z = self.transact_get(RCV_AI, CMD_ZOOM_RATIO_GET, "zoom ratio")?;
+        let zoom = z
+            .payload
+            .get(..4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64)
+            .filter(|z| (1.0..=10.0).contains(z))
+            .ok_or(Error::NoReply("zoom ratio"))?;
+        let i16_at = |o: usize| deci_degrees(i16::from_le_bytes([g.payload[o], g.payload[o + 1]]));
         Ok(Pose {
-            pan_deg: pan as f64 / controls::ASEC_PER_DEG,
-            tilt_deg: tilt as f64 / controls::ASEC_PER_DEG,
-            zoom_ratio: 1.0 + (zoom - zmin) as f64 / (zmax - zmin) as f64,
+            pan_deg: i16_at(10),
+            tilt_deg: i16_at(8),
+            zoom_ratio: zoom,
         })
     }
 
@@ -784,11 +975,15 @@ impl Device {
             payload.extend_from_slice(&1.0f32.to_le_bytes());
         }
         self.send_set(RCV_AI, CMD_PRESET_TRIG, &payload)?;
-        // Without a known position (Tiny 3) the UVC readback cannot be
-        // re-synced; `status` keeps showing the last host-set angle.
         let Some(pose) = p.pose else {
             return Ok(None);
         };
+        // The UVC re-sync below is the Tiny 2's (verified there). The Tiny 3
+        // stores tilt in the gimbal's own sign, and writing that through UVC
+        // is unverified, so its readback is left as it was.
+        if self.model.family == Family::Tiny3 {
+            return Ok(Some(pose));
+        }
         let clamp = |cid, deg: f64| {
             let (lo, hi) = self.gimbal_range_deg(cid);
             ((deg.clamp(lo, hi)) * controls::ASEC_PER_DEG).round() as i32
@@ -805,20 +1000,36 @@ impl Device {
     }
 
     /// Store the current pose in on-camera slot `slot` (create or overwrite),
-    /// then read the slot back to confirm the camera kept it.
+    /// as OBSBOT Center does, then read the slot back to confirm it.
+    ///
+    /// * Tiny 3: `0x3944` ADD with the i16 record for a new and an existing
+    ///   slot alike, then `0x3A84` with the name (Center always re-sends it;
+    ///   a new slot gets Center's default "PresetN").
+    /// * Tiny 2: an occupied slot gets `0x3E04` UPDATE_ONLY with the f32
+    ///   record and the -1000 sentinel (byte-identical to Center); a new slot
+    ///   gets `0x3944` ADD in the same layout (not yet captured from Center).
     pub fn preset_save(&self, slot: u8) -> Result<Pose> {
         preset_writes_allowed()?;
         self.model.require(Feature::PresetSave)?;
         let idx = check_slot(slot)?;
-        let occupied = self.preset(slot)?.pose.is_some();
+        let existing = self.preset(slot)?;
         let pose = self.current_pose()?;
-        let cmd = if occupied {
-            CMD_PRESET_UPDATE
+        if self.model.family == Family::Tiny3 {
+            let name = existing.name.unwrap_or_else(|| format!("Preset{slot}"));
+            self.send_set(
+                RCV_AI,
+                CMD_PRESET_ADD,
+                &pose_record_tiny3(idx, &pose, Tiny3Box::Add),
+            )?;
+            self.send_set(RCV_AI, CMD_PRESET_NAME_SET, &name_payload(idx, &name))?;
         } else {
-            CMD_PRESET_ADD
-        };
-        // Trailing -1000.0 is the sentinel ADD/UPDATE require.
-        self.send_set(RCV_AI, cmd, &pose_payload(idx, &pose, -1000.0))?;
+            let cmd = if existing.occupied {
+                CMD_PRESET_UPDATE_ONLY
+            } else {
+                CMD_PRESET_ADD
+            };
+            self.send_set(RCV_AI, cmd, &pose_record_tiny2(idx, &pose, -1000.0))?;
+        }
         for _ in 0..10 {
             std::thread::sleep(Duration::from_millis(200));
             if self
@@ -832,19 +1043,88 @@ impl Device {
         Err(self.model.unconfirmed(Feature::PresetSave))
     }
 
-    /// Empty on-camera slot `slot`.
+    /// Empty on-camera slot `slot`, as OBSBOT Center does: `0x3984` with the
+    /// slot, and on the Tiny 2 also `0x3D84` with an unset settings record so
+    /// the old "Additional settings" don't stay behind in the empty slot.
+    /// (Center's Tiny 3 delete sent only `0x3984`.)
     pub fn preset_delete(&self, slot: u8) -> Result<()> {
         preset_writes_allowed()?;
         self.model.require(Feature::PresetSave)?;
         let idx = check_slot(slot)?;
-        if self.preset(slot)?.pose.is_none() {
+        if !self.preset(slot)?.occupied {
             return Ok(());
         }
         self.send_set(RCV_AI, CMD_PRESET_DELETE, &idx.to_le_bytes())?;
+        if self.model.family != Family::Tiny3 {
+            let mut p = idx.to_le_bytes().to_vec();
+            p.extend_from_slice(&TINY2_UNSET_ACTIONS);
+            self.send_set(RCV_AI, CMD_PRESET_ACTIONS_SET, &p)?;
+        }
         for _ in 0..10 {
             std::thread::sleep(Duration::from_millis(200));
-            if self.preset(slot)?.pose.is_none() {
+            if !self.preset(slot)?.occupied {
                 return Ok(());
+            }
+        }
+        Err(self.model.unconfirmed(Feature::PresetSave))
+    }
+
+    /// Rename on-camera preset `slot` (`0x3A84`, same on both models), then
+    /// read the name back.
+    pub fn preset_rename(&self, slot: u8, name: &str) -> Result<()> {
+        preset_writes_allowed()?;
+        self.model.require(Feature::PresetSave)?;
+        let idx = check_slot(slot)?;
+        check_preset_name(name)?;
+        if !self.preset(slot)?.occupied {
+            return Err(Error::Config(format!("preset {slot} is empty")));
+        }
+        self.send_set(RCV_AI, CMD_PRESET_NAME_SET, &name_payload(idx, name))?;
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(200));
+            if self.preset(slot)?.name.as_deref() == Some(name) {
+                return Ok(());
+            }
+        }
+        Err(self.model.unconfirmed(Feature::PresetSave))
+    }
+
+    /// Replace preset `slot`'s 40-byte "Additional settings" record, as
+    /// OBSBOT Center saves them on a Tiny 2: `0x3D84` with the record, then
+    /// `0x3E04` with the slot's pose. Center re-sends the *live* pose there
+    /// (so a preset moves if tracking moved the camera while editing); this
+    /// re-sends the slot's stored pose so only the settings change.
+    ///
+    /// Refused on the Tiny 3: Center also writes the two OPA records
+    /// (`0x1D44`) with values that are not decoded yet.
+    pub fn preset_set_actions(&self, slot: u8, record: &[u8; 40]) -> Result<PresetActions> {
+        preset_writes_allowed()?;
+        self.model.require(Feature::PresetSave)?;
+        if self.model.family == Family::Tiny3 {
+            return Err(Error::Unsupported {
+                feature: "writing preset settings (OPA records not decoded)".into(),
+                model: self.model.name.into(),
+            });
+        }
+        let idx = check_slot(slot)?;
+        let pose = self
+            .preset(slot)?
+            .pose
+            .ok_or_else(|| Error::Config(format!("preset {slot} is empty; save it first")))?;
+        let mut p = idx.to_le_bytes().to_vec();
+        p.extend_from_slice(record);
+        self.send_set(RCV_AI, CMD_PRESET_ACTIONS_SET, &p)?;
+        self.send_set(
+            RCV_AI,
+            CMD_PRESET_UPDATE_ONLY,
+            &pose_record_tiny2(idx, &pose, -1000.0),
+        )?;
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(200));
+            if let Ok(a) = self.preset_actions(slot) {
+                if &a.raw == record {
+                    return Ok(a);
+                }
             }
         }
         Err(self.model.unconfirmed(Feature::PresetSave))
@@ -910,35 +1190,57 @@ impl Device {
         })
     }
 
-    /// Make on-camera preset `slot` the power-on state, as OBSBOT Center's
-    /// "As Initial State" does: the power-on record becomes a copy of the
-    /// slot's pose (with the slot index first) and of its 40-byte settings
-    /// record, byte for byte. Both are read back and must match exactly;
-    /// otherwise this fails and OBSBOT Center can set it instead.
+    /// Make on-camera preset `slot` the power-on state, exactly as OBSBOT
+    /// Center's "As Initial State" does on each model:
     ///
-    /// Only record shapes read from the camera are written: the 24-byte boot
-    /// pose (`AI_SET_GIM_BOOT_POS`, confirmed by replug upstream) and the
-    /// unchanged 40-byte actions record (`AI_SET_BOOT_PRESETS_ACTIONS`, the
-    /// command Center sends).
+    /// 1. `0x3EC4` with the slot's pose record — on the Tiny 2 the camera's
+    ///    own `0x3A44` reply, byte for byte; on the Tiny 3 the i16 record
+    ///    rebuilt with Center's power-on box;
+    /// 2. `0x3E44` with the slot's 40-byte settings record, unchanged;
+    /// 3. Tiny 3 only: `0x1C84` with each of the slot's two OPA records
+    ///    (`0x1D04`), prefixed with the sub-index.
+    ///
+    /// The power-on slot, pose and settings are read back and must match;
+    /// otherwise this fails and OBSBOT Center can set it instead.
     pub fn set_power_on_preset(&self, slot: u8) -> Result<(Pose, PresetActions)> {
         self.model.require(Feature::PowerOnPose)?;
-        if self.model.family == Family::Tiny3 {
-            return Err(Error::Config(format!(
-                "the {} does not report preset positions, so its power-on state can't be \
-                 copied from a preset here; set it in OBSBOT Center (As Initial State)",
-                self.model.name
-            )));
+        let family = self.model.family;
+        if family == Family::Tiny3 {
+            // Mapped from Center but not yet replayed on hardware.
+            preset_writes_allowed()?;
         }
         let idx = check_slot(slot)?;
-        let pose = self.preset(slot)?.pose.ok_or_else(|| {
-            Error::Config(format!(
-                "preset {slot} is empty; save it in OBSBOT Center first"
-            ))
-        })?;
+        let empty = || Error::Config(format!("preset {slot} is empty; save it first"));
+        let record = self.pose_record(idx).map_err(|_| empty())?;
+        let pose = decode_pose_record(family, &record).ok_or_else(empty)?;
         let actions = self.preset_actions(slot)?;
-        self.send_set(RCV_AI, CMD_BOOT_POS_SET, &pose_payload(idx, &pose, 0.0))?;
-        std::thread::sleep(Duration::from_millis(200));
+        let boot_record = match family {
+            Family::Tiny3 => pose_record_tiny3(idx, &pose, Tiny3Box::PowerOn),
+            _ => record[..24].to_vec(),
+        };
+        let opa = if family == Family::Tiny3 {
+            (0..2u32)
+                .map(|sub| {
+                    let mut req = idx.to_le_bytes().to_vec();
+                    req.extend_from_slice(&sub.to_le_bytes());
+                    let r =
+                        self.transact_get_with(RCV_AI, CMD_PRESET_OPA_GET, &req, "preset OPA")?;
+                    let data = r.payload.get(..39).ok_or(Error::NoReply("preset OPA"))?;
+                    let mut p = vec![sub as u8];
+                    p.extend_from_slice(data);
+                    Ok(p)
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        self.send_set(RCV_AI, CMD_BOOT_PRESET_SET, &boot_record)?;
+        std::thread::sleep(Duration::from_millis(50));
         self.send_set(RCV_AI, CMD_BOOT_ACTIONS_SET, &actions.raw)?;
+        for p in &opa {
+            std::thread::sleep(Duration::from_millis(50));
+            self.send_set(RCV_AI, CMD_BOOT_OPA_SET, p)?;
+        }
         for _ in 0..10 {
             std::thread::sleep(Duration::from_millis(200));
             if self.boot_slot()? == Some(slot)
@@ -955,74 +1257,85 @@ impl Device {
         )))
     }
 
-    /// Read-only dump of the records that may hold OBSBOT Center's "As
-    /// Initial State" (power-on) settings, for decoding where the tracking
-    /// mode is stored. Each is a header-only GET of a named firmware command;
-    /// nothing is written.
-    pub fn boot_records(&self) -> Vec<(&'static str, Result<Vec<u8>>)> {
-        [
-            ("AI_GET_GIM_BOOT_POS 0x3884", RCV_AI, CMD_BOOT_POS_GET),
-            ("AI_GET_BOOT_PRESETS_ACTIONS 0x3E84", RCV_AI, 0x3E84),
-            ("AI_GET_INITIAL_POSITION_OPA 0x1C44", RCV_AI, 0x1C44),
-            ("CAM_GET_BOOT_STATE 0x0382", RCV_CAMERA, 0x0382),
-        ]
-        .into_iter()
-        .map(|(name, rcv, cmd)| (name, self.transact_get(rcv, cmd, name).map(|r| r.payload)))
-        .chain((0..PRESET_SLOTS as u32).flat_map(|idx| {
-            const ACTIONS: [&str; 3] = [
-                "AI_GET_PRESETS_ACTIONS 0x3DC4 slot 1",
-                "AI_GET_PRESETS_ACTIONS 0x3DC4 slot 2",
-                "AI_GET_PRESETS_ACTIONS 0x3DC4 slot 3",
-            ];
-            const OPA: [&str; 3] = [
-                "AI_GET_PRESET_OPA 0x1D04 slot 1",
-                "AI_GET_PRESET_OPA 0x1D04 slot 2",
-                "AI_GET_PRESET_OPA 0x1D04 slot 3",
-            ];
-            let i = idx as usize;
-            [(ACTIONS[i], 0x3DC4u16), (OPA[i], 0x1D04)].map(|(name, cmd)| {
-                (
-                    name,
-                    self.transact_get_with(RCV_AI, cmd, &idx.to_le_bytes(), name)
-                        .map(|r| r.payload),
-                )
-            })
-        }))
-        .chain(std::iter::once((
-            "AI_GET_GIMBAL_PRESET_LIST 0x3B44",
-            self.transact_get(RCV_AI, 0x3B44, "AI_GET_GIMBAL_PRESET_LIST")
+    /// Read-only dump of the preset and power-on records, each requested the
+    /// way OBSBOT Center requests it (the request length matters: a short
+    /// request gets no reply). Nothing is written.
+    pub fn boot_records(&self) -> Vec<(String, Result<Vec<u8>>)> {
+        let family = self.model.family;
+        let get = |cmd: u16, req: &[u8], what: &'static str| {
+            self.transact_get_with(RCV_AI, cmd, req, what)
+                .map(|r| r.payload)
+        };
+        let u32s = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let mut out: Vec<(String, Result<Vec<u8>>)> = vec![
+            (
+                "AI_GET_GIM_BOOT_POS 0x3884".into(),
+                get(CMD_BOOT_POS_GET, &[], "power-on position"),
+            ),
+            (
+                "AI_GET_BOOT_PRESETS_ACTIONS 0x3E84".into(),
+                get(CMD_BOOT_ACTIONS_GET, &[], "power-on settings"),
+            ),
+        ];
+        for sub in 0..2u32 {
+            out.push((
+                format!("AI_GET_INITIAL_POSITION_OPA 0x1C44 sub {sub}"),
+                get(CMD_BOOT_OPA_GET, &u32s(&[sub]), "power-on OPA"),
+            ));
+        }
+        out.push((
+            "CAM_GET_BOOT_STATE 0x0382".into(),
+            self.transact_get(RCV_CAMERA, 0x0382, "boot state")
                 .map(|r| r.payload),
-        )))
-        .chain((0..PRESET_SLOTS as u32).flat_map(|idx| {
-            const VALUE: [&str; 3] = [
-                "AI_GET_GIMBAL_PRESET_ID_VALUE 0x3A44 slot 1",
-                "AI_GET_GIMBAL_PRESET_ID_VALUE 0x3A44 slot 2",
-                "AI_GET_GIMBAL_PRESET_ID_VALUE 0x3A44 slot 3",
-            ];
-            const NAME: [&str; 3] = [
-                "AI_GET_GIMBAL_PRESET_ID_NAME 0x3B04 slot 1",
-                "AI_GET_GIMBAL_PRESET_ID_NAME 0x3B04 slot 2",
-                "AI_GET_GIMBAL_PRESET_ID_NAME 0x3B04 slot 3",
-            ];
-            let i = idx as usize;
-            [(VALUE[i], 0x3A44u16), (NAME[i], 0x3B04)].map(|(name, cmd)| {
-                (
-                    name,
-                    self.transact_get_with(RCV_AI, cmd, &idx.to_le_bytes(), name)
-                        .map(|r| r.payload),
-                )
-            })
-        }))
-        .chain(std::iter::once((
-            "XU selector 0x0C (raw preset list, GET only)",
-            self.fd.xu_get(XU_UNIT, SEL_PRESET_LIST).map(|b| b.to_vec()),
-        )))
-        .chain(std::iter::once((
-            "AI_GET_PRESETS_ACTIONS 0x3DC4 (no slot)",
-            self.transact_get(RCV_AI, 0x3DC4, "AI_GET_PRESETS_ACTIONS")
-                .map(|r| r.payload),
-        )))
-        .collect()
+        ));
+        out.push(match family {
+            Family::Tiny3 => (
+                "preset list 0x3D04".into(),
+                get(CMD_T3_PRESET_LIST, &[], "preset list"),
+            ),
+            _ => (
+                "AI_GET_GIMBAL_PRESET_LIST 0x3B44".into(),
+                get(0x3B44, &[], "preset list"),
+            ),
+        });
+        for idx in 0..PRESET_SLOTS as u32 {
+            let slot = idx + 1;
+            out.push((
+                format!("AI_GET_GIMBAL_PRESET_ID_VALUE 0x3A44 slot {slot}"),
+                get(
+                    CMD_PRESET_VALUE_GET,
+                    &pose_request(family, idx),
+                    "preset position",
+                ),
+            ));
+            out.push(match family {
+                Family::Tiny3 => (
+                    format!("preset name 0x3CC4 slot {slot}"),
+                    get(CMD_T3_PRESET_NAME, &u32s(&[idx]), "preset name"),
+                ),
+                _ => (
+                    format!("AI_GET_GIMBAL_PRESET_ID_NAME 0x3B04 slot {slot}"),
+                    get(0x3B04, &u32s(&[idx]), "preset name"),
+                ),
+            });
+            out.push((
+                format!("AI_GET_PRESETS_ACTIONS 0x3DC4 slot {slot}"),
+                get(CMD_PRESET_ACTIONS_GET, &u32s(&[idx]), "preset settings"),
+            ));
+            for sub in 0..2u32 {
+                out.push((
+                    format!("AI_GET_PRESET_OPA 0x1D04 slot {slot} sub {sub}"),
+                    get(CMD_PRESET_OPA_GET, &u32s(&[idx, sub]), "preset OPA"),
+                ));
+            }
+        }
+        if family != Family::Tiny3 {
+            out.push((
+                "XU selector 0x0C (raw preset list, GET only)".into(),
+                self.fd.xu_get(XU_UNIT, SEL_PRESET_LIST).map(|b| b.to_vec()),
+            ));
+        }
+        out
     }
 
     /// Raw selector-13 preset entries (all 60 bytes), to look for fields past
@@ -1441,24 +1754,110 @@ mod tests {
         assert!(decode_preset_entry(&bad).is_none());
     }
 
+    fn hex(s: &str) -> Vec<u8> {
+        s.split_whitespace()
+            .map(|b| u8::from_str_radix(b, 16).unwrap())
+            .collect()
+    }
+
+    fn pose(pan_deg: f64, tilt_deg: f64, zoom_ratio: f64) -> Pose {
+        Pose {
+            pan_deg,
+            tilt_deg,
+            zoom_ratio,
+        }
+    }
+
+    // Every expected payload below was captured from OBSBOT Center over USB
+    // (2026-11-23, research/tiny3-presets on the tiny3-preset-research branch).
+
     #[test]
-    fn pose_payloads_have_the_widths_the_firmware_requires() {
-        let p = Pose {
-            pan_deg: -35.0,
-            tilt_deg: -20.0,
-            zoom_ratio: 1.0,
-        };
-        // Boot pose: [0, yaw, pitch, roll, zoom, 0] = 24 bytes.
-        let boot = pose_payload(0, &p, 0.0);
-        assert_eq!(boot.len(), 24);
-        assert_eq!(&boot[4..8], &(-35.0f32).to_le_bytes());
-        assert_eq!(&boot[20..24], &0.0f32.to_le_bytes());
-        // ADD/UPDATE: slot index then the same pose with a -1000 sentinel.
-        let add = pose_payload(2, &p, -1000.0);
-        assert_eq!(&add[0..4], &2u32.to_le_bytes());
-        assert_eq!(&add[20..24], &(-1000.0f32).to_le_bytes());
+    fn tiny2_update_matches_obsbot_center() {
+        // Center's 0x3E04 updating Preset3 (slot 2); GIM_STATE read pan 365,
+        // tilt 52 deci-degrees.
+        let got = pose_record_tiny2(2, &pose(deci_degrees(365), deci_degrees(52), 1.0), -1000.0);
+        assert_eq!(
+            got,
+            hex("02 00 00 00 00 00 12 42 67 66 a6 40 00 00 00 00 00 00 80 3f 00 00 7a c4")
+        );
+        // Settings save re-sent the pose at 36 / 303 deci-degrees.
+        let got = pose_record_tiny2(2, &pose(deci_degrees(36), deci_degrees(303), 1.0), -1000.0);
+        assert_eq!(
+            got,
+            hex("02 00 00 00 67 66 66 40 67 66 f2 41 00 00 00 00 00 00 80 3f 00 00 7a c4")
+        );
         assert!(check_slot(0).is_err() && check_slot(4).is_err());
         assert_eq!(check_slot(3).unwrap(), 2);
+    }
+
+    #[test]
+    fn tiny3_add_matches_obsbot_center() {
+        for (idx, p, want) in [
+            (
+                0,
+                pose(56.70, -50.40, 2.00),
+                "00 00 00 00 26 16 50 ec 00 00 c8 00 b5 ff b5 ff af 00 af 00 00 00 00 00",
+            ),
+            (
+                0,
+                pose(-70.40, 34.40, 1.21),
+                "00 00 00 00 80 e4 70 0d 00 00 79 00 64 ff 64 ff 00 01 00 01 00 00 00 00",
+            ),
+            (
+                1,
+                pose(-69.70, 9.30, 1.21),
+                "01 00 00 00 c6 e4 a2 03 00 00 79 00 64 ff 64 ff 00 01 00 01 00 00 00 00",
+            ),
+        ] {
+            assert_eq!(
+                pose_record_tiny3(idx, &p, Tiny3Box::Add),
+                hex(want),
+                "{p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tiny3_power_on_matches_obsbot_center() {
+        // Center's 0x3EC4 for Test4 (slot 0) "As Initial State".
+        let got = pose_record_tiny3(0, &pose(-70.40, 34.39, 1.21), Tiny3Box::PowerOn);
+        assert_eq!(
+            got,
+            hex("00 00 00 00 80 e4 6f 0d 00 00 79 00 00 00 00 00 53 00 53 00 00 00 00 00")
+        );
+    }
+
+    #[test]
+    fn stored_pose_records_decode() {
+        // Tiny 3 0x3A44 reply (5-byte request) for Test4.
+        let t3 = hex("00 00 00 00 80 e4 70 0d 00 00 79 00 08 00 08 00 5b 00 5b 00 64 00 00 00");
+        let p = decode_pose_record(Family::Tiny3, &t3).unwrap();
+        assert_eq!((p.pan_deg, p.tilt_deg, p.zoom_ratio), (-70.4, 34.4, 1.21));
+        // Tiny 2 0x3A44 reply (4-byte request) for Preset3.
+        let t2 = hex("02 00 00 00 9a 99 0b c2 67 66 66 bf 00 00 00 00 00 00 80 3f 00 00 00 00");
+        let p = decode_pose_record(Family::Tiny2, &t2).unwrap();
+        assert!((p.pan_deg + 34.9).abs() < 1e-4 && (p.tilt_deg + 0.9).abs() < 1e-4);
+        assert_eq!(p.zoom_ratio, 1.0);
+        assert!(decode_pose_record(Family::Tiny3, &t3[..20]).is_none());
+        assert_eq!(pose_request(Family::Tiny3, 1), vec![1, 0, 0, 0, 0]);
+        assert_eq!(pose_request(Family::Tiny2, 1), vec![1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn names_and_delete_record_match_obsbot_center() {
+        assert_eq!(name_payload(1, "Set5"), hex("01 00 00 00 53 65 74 35"));
+        assert!(check_preset_name("Set5").is_ok());
+        assert!(check_preset_name("").is_err());
+        assert!(check_preset_name(&"x".repeat(25)).is_err());
+        assert!(check_preset_name("caf\u{e9}").is_err());
+        // Center's Tiny 2 delete follow-up (0x3D84) after the slot index.
+        assert_eq!(
+            TINY2_UNSET_ACTIONS.to_vec(),
+            hex(
+                "fe ff ff ff ff ff ff ff 80 ff ff ff ff ff ff ff 00 00 00 00 ff ff ff ff \
+                 00 ff ff ff ff ff ff ff ff 00 00 00 00 00 00 00"
+            )
+        );
     }
 
     #[test]

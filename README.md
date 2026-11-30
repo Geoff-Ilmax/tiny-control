@@ -38,7 +38,7 @@ All share one control protocol; only the USB product ID differs.
 | Model | USB ID | Status |
 |---|---|---|
 | OBSBOT Tiny 3 Lite | `3564:ff04` | ✅ **Verified** upstream on real hardware (firmware 0510); framing modes treated as unsupported, like the Tiny 3 |
-| OBSBOT Tiny 3 | `3564:ff02` | ✅ **Verified**: every command, except tracking speed and the upper/close/headless/lower framing modes (not supported on this model). Presets: list + recall verified; power-on via OBSBOT Center |
+| OBSBOT Tiny 3 | `3564:ff02` | ✅ **Verified**: every command, except tracking speed and the upper/close/headless/lower framing modes (not supported on this model). Presets: list (with positions and names) + recall verified; power-on via OBSBOT Center for now |
 | OBSBOT Tiny 2 | `3564:fef8` | ✅ **Verified**: every command |
 | Other OBSBOT (`3564:*`) | | ⚠️ Detected as "unrecognized model", every feature treated as untested |
 
@@ -171,8 +171,9 @@ tinyctl -c 1 preset list          # the camera's own slots 1-3 + power-on positi
 tinyctl -c 1 preset recall 2      # same slots OBSBOT Center uses; also applies the
                                   # preset's Additional settings (tracking, image, WB)
 tinyctl -c 1 preset power-on 2    # power on at preset 2 with its Additional settings
-# preset save / delete and power-on off are disabled: an earlier save wrote a
-# Tiny 2's preset settings record wrongly. Use OBSBOT Center for those.
+# preset save / delete / rename and power-on off are disabled until each is
+# tested on hardware (their bytes now match OBSBOT Center's, see PROTOCOL.md).
+# Use OBSBOT Center for those, and for power-on on the Tiny 3.
 
 tinyctl -c 1 wb temp 4000         # manual white balance, 4000K
 tinyctl -c 1 wb auto

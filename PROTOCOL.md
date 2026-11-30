@@ -93,9 +93,11 @@ not. The Tiny 3 reportedly discards preset
   `count` times. Entry: status u8 (`0` valid, `2` end, `3` empty store), slot
   idx u8 (0-based), pad u16, pitch i16 and yaw i16 (1/100°), zoom u16 (1/100
   ratio), NUL-terminated base64 name.
-- **Write** (framed V3, receiver `0x04`): ADD `0x3944` / UPDATE `0x3E04` =
-  `idx u32` + pan, tilt, roll, zoom f32 + `-1000.0` sentinel; RECALL `0x39C4`
-  = `idx u32` + four `1.0` f32; DELETE `0x3984` = `idx u32`.
+- **Write** (framed V3, receiver `0x04`): see "Preset writes as OBSBOT Center
+  sends them" below — captured from Center itself, per model. On the Tiny 2:
+  ADD `0x3944` / UPDATE_ONLY `0x3E04` = `idx u32` + pan, tilt, roll, zoom f32
+  + `-1000.0` sentinel; RECALL `0x39C4` = `idx u32` + four `1.0` f32; DELETE
+  `0x3984` = `idx u32`.
 - **Recall on Linux** leaves uvcvideo's cached pan/tilt stale; tinyctl also
   writes the slot's pan/tilt through UVC.
 - **Power-on position**: `AI_SET_GIM_BOOT_POS` `0x3844` = six f32
@@ -103,17 +105,25 @@ not. The Tiny 3 reportedly discards preset
   discarded); `AI_GET_GIM_BOOT_POS` `0x3884` (header-only GET) reads it back;
   `AI_RST_GIM_BOOT_POS` `0x38C4` restores the factory pose. lxman confirmed it
   by write → physical replug. It is one pose, not a link to a slot.
+  **OBSBOT Center never sends `0x3844`**: its "As Initial State" uses `0x3EC4`
+  with the same 24-byte layout on both models (below), and tinyctl now does too.
 - **Per-preset "Additional settings"** (OBSBOT Center: AI mode, tracking,
   image…) are probably the **actions** records: `AI_GET_PRESETS_ACTIONS`
   `0x3DC4` / `AI_SET_PRESETS_ACTIONS` `0x3D84`, and for the power-on state
   `AI_GET_BOOT_PRESETS_ACTIONS` `0x3E84` / `AI_SET_BOOT_PRESETS_ACTIONS`
   `0x3E44`. The selector-13 preset entry holds only pose + name.
-- **What went wrong here:** tinyctl's "update" used `0x3E04`, whose firmware
-  name is `AI_SET_PRESET_UPDATE_ONLY` and sits among the actions commands — the
-  plain pose update is `AI_SET_GIMBAL_PRESET_UPDATE` `0x3A04`. After one
-  `0x3E04` write the Tiny 2 had hue, contrast, saturation and sharpness at 0
-  in Desk mode and stopped confirming tracking; rebuilding the presets and
-  initial state in OBSBOT Center fixed it. Do not send `0x3E04`.
+- **What went wrong here — revised.** tinyctl's "update" used `0x3E04`
+  (`AI_SET_PRESET_UPDATE_ONLY`). After those writes the Tiny 2 had hue,
+  contrast, saturation and sharpness at 0 in Desk mode and stopped confirming
+  tracking; rebuilding the presets and initial state in OBSBOT Center fixed
+  it. A USB capture of Center (2026-11-23) shows **Center itself updates Tiny 2
+  presets with `0x3E04` in exactly tinyctl's layout**, so the layout was not
+  the cause. What tinyctl did differently: it took the pose from the UVC
+  controls (stale after the camera moves itself) with a guessed zoom scale,
+  set the power-on pose with `0x3844` (Center uses `0x3EC4`), and deleted
+  without clearing the slot's settings record (Center sends `0x3D84` after
+  `0x3984`). All three now follow Center; writes stay disabled until each is
+  replay-tested on hardware.
 - **Actions record layout** (40 bytes, same for each preset via `0x3DC4`
   with a `u32` slot index in a `0x21` GET, and for power-on via `0x3E84`).
   Decoded on a Tiny 2 by setting distinct values in OBSBOT Center:
@@ -154,8 +164,9 @@ not. The Tiny 3 reportedly discards preset
     00 ff 00 80 00 80 00 1c 1c ff…` (`0x0d48` = 3400 at 14–15, likely WB).
     The power-on copy equals preset 1's, so "As Initial State" copies here too.
   - Flat selector `0x0C` gives no usable list, and slots without a preset do
-    not answer `0x3DC4`. tinyctl refuses preset commands on the Tiny 3
-    family until these are decoded; `probe boot` dumps them.
+    not answer `0x3DC4`. The list, names and poses come from other commands
+    (`0x3D04`, `0x3CC4`, `0x3A44` with a 5-byte request) — see "Preset writes
+    as OBSBOT Center sends them".
 - **Tiny 3 actions record, decode from three Center presets** (40 bytes via
   `0x3DC4`; the power-on copy equals the "As Initial State" preset's):
 
@@ -171,7 +182,7 @@ not. The Tiny 3 reportedly discards preset
   | 11 | ISO / 100 | `01` | `01` | `16` | P3 ISO 2200 |
   | 13 | WB mode | `00` | `00` | `05` | `05` manual |
   | 14–15 | WB temp u16 | 4000 | 4000 | 4000 | P3 4000K |
-  | 16 | image adjust present | `01` | `01` | `00` | P3 has no image values |
+  | 16 | not an "image set" flag | `01` | `01` | `00` | a later preset had image values 46–49 with `00` here; read the values (`ff` = unset) |
   | 17 / 19 | blur on / level | `01`/`02` | `00`/`02` | `00`/`00` | |
   | 20–23 | contrast, sat, sharp, hue | 46 47 48 49 | 36 37 38 39 | `ff`×4 | |
   | 24 | auto zoom | `00` | `00` | `01` | `00` off, `01` full body (other framings not seen) |
@@ -191,12 +202,61 @@ not. The Tiny 3 reportedly discards preset
   `01 00 00 00 | 00 | −4.58 | −3.10 | 0 | 1.66 | 0.5 | 0.5 | 0.6024 | 1.0 | 00`
   — slot index, pad, unaligned f32 yaw, pitch, roll, zoom, then what looks
   like a crop window: centre 0.5/0.5 and width 0.6024 = 1/1.66.
-- **Tiny 3 preset poses are not readable** by any path tried: flat selector
-  `0x0C` is all zeros and the framed list/value/name GETs (`0x3B44`, `0x3A44`,
-  `0x3B04`) do not answer. Only the actions records (and the power-on pose)
-  are.
+- **Tiny 3 preset poses are readable** — the earlier probes used the wrong
+  request length. `0x3A44` answers a **5-byte** request (u32 slot + one `0`
+  byte) with the i16 record below; a 4-byte request gets a malformed reply.
+  `0x3B44` / `0x3B04` do not answer on the Tiny 3; Center uses `0x3D04` /
+  `0x3CC4` there.
 - Replies: flags `0x09` is an ACK with no payload (stale bytes follow), `0x89`
   an error with the code at bytes 14–15; both are handled by `frame::parse`.
+
+### Preset writes as OBSBOT Center sends them
+
+Captured from OBSBOT Center 2 over USB (QEMU `usb-host` pcap of a Windows VM,
+2026-11-23) on a Tiny 3 (`3564:ff02`) and a Tiny 2 (`3564:fef8`). Raw notes,
+captures decoder and replay tool: branch `tiny3-preset-research`,
+`research/tiny3-presets/`. All framed V3, receiver `0x04`, slots 0-based on
+the wire.
+
+**Pose records** (24 bytes). Center takes the live pose from `GIM_STATE`
+`0x6604` (pan = i16 at 10, tilt = i16 at 8, deci-degrees in the gimbal's own
+sign; converted as `i16 as f32 * 0.1`) and zoom from `0x6804` (f32).
+
+- Tiny 2: `u32 slot | f32 pan | f32 tilt | f32 roll 0 | f32 zoom | f32 trailer`
+  — trailer `-1000.0` in ADD / UPDATE_ONLY, `0` in stored and power-on records.
+- Tiny 3: `u32 slot | i16 pan×100 | i16 tilt×100 | i16 roll 0 | u16 zoom×100 |
+  i16 x0, y0, x1, y1 | u32 0`. The box is recomputed by the camera (it always
+  reads back centred on 50, width ≈ 100/zoom); Center writes `50 ± 25000 //
+  zoom100` in ADD and `(0, 0, w, w)`, `w = round(10000 / zoom100)`, in the
+  power-on write.
+
+| Action | Tiny 2 | Tiny 3 |
+|---|---|---|
+| List slots | `0x3B44` → u8 per slot | `0x3D04` → u8 per slot, **in save order** |
+| Read name | `0x3B04` + u32 slot | `0x3CC4` + u32 slot |
+| Read pose | `0x3A44` + u32 slot (4 B) | `0x3A44` + u32 slot + `00` (5 B) |
+| Save new | not captured (`0x3944` assumed) | `0x3944` ADD, then `0x3A84` name (default `PresetN`) |
+| Overwrite | `0x3E04` UPDATE_ONLY | `0x3944` ADD again, then `0x3A84` |
+| Rename | `0x3A84` u32 slot + ASCII | same |
+| Recall | `0x39C4` u32 slot + 4 × f32 1.0 | same |
+| Settings | `0x3D84` u32 slot + 40 B, then `0x3E04` with the **live** pose | `0x3D84`, `0x1D44` × 2 (OPA), `0x3E04` (i16 record) |
+| As Initial State | `0x3EC4` with the `0x3A44` record, then `0x3E44` settings | `0x3EC4` (i16), `0x3E44`, `0x1C84` × 2 (OPA copy) |
+| Delete | `0x3984` u32 slot, then `0x3D84` with an unset record | `0x3984` (preset had no settings) |
+
+OPA records (Tiny 3; contents not decoded): read `0x1D04` + u32 slot + u32 sub
+(0, 1) → 39 bytes; power-on read `0x1C44` + u32 sub; power-on write `0x1C84` =
+u8 sub + the 39 bytes; preset write `0x1D44` = u32 slot + u8 sub + 39 bytes.
+
+Replayed from Linux on the Tiny 3 with Center's exact bytes: save (ADD +
+name), recall and delete — read back exactly, no change to the status block,
+power-on records or image controls. Not yet replayed: settings and power-on
+writes (either model), and any Tiny 2 write.
+
+Side observations: the Tiny 3 comes back from every re-enumeration with
+manual white balance (tiny-guard restores auto); it reports tracking as off
+while nobody is in view; Center applies preset settings live while its editor
+is open, and Center's settings save stores the live pose, so a preset moves if
+tracking moved the camera meanwhile.
 
 Identification with several cameras:
 

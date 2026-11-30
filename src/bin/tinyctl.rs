@@ -66,7 +66,7 @@ GIMBAL
     preset recall <1|2|3> Move to an on-camera preset (shared with OBSBOT Center)
     preset power-on <1|2|3>  Make that preset (position + Additional settings) the
                           camera's power-on state, like 'As Initial State'
-    preset save|delete <1|2|3>, preset power-on off
+    preset save|delete <1|2|3>, preset rename <1|2|3> <name>, preset power-on off
                           DISABLED: use OBSBOT Center
 
 IMAGE
@@ -1317,6 +1317,16 @@ fn cmd_preset(id: &str, dev: &Device, rest: &[String], json: bool) -> Result<()>
             println!("preset {slot} is now empty");
             Ok(())
         }
+        Some("rename") | Some("name") => {
+            let slot = need_slot(rest, "preset rename <1|2|3> <name>")?;
+            let name = rest[2..].join(" ");
+            if name.is_empty() {
+                return Err(Error::Usage("preset rename <1|2|3> <name>".into()));
+            }
+            dev.preset_rename(slot, &name)?;
+            println!("preset {slot} is now named \"{name}\"");
+            Ok(())
+        }
         Some("power-on") | Some("boot") => match rest.get(1).map(String::as_str) {
             None => cmd_preset(id, dev, &["list".into()], json),
             Some("off") | Some("reset") | Some("default") => {
@@ -1339,7 +1349,9 @@ fn cmd_preset(id: &str, dev: &Device, rest: &[String], json: bool) -> Result<()>
             }
         },
         _ => Err(Error::Usage(
-            "preset list | recall|save|delete <1|2|3> | power-on <1|2|3>|off".into(),
+            "preset list | recall|save|delete <1|2|3> | rename <1|2|3> <name> | \
+             power-on <1|2|3>|off"
+                .into(),
         )),
     }
 }

@@ -180,9 +180,18 @@ impl Model {
     /// apply. On an untested model this says so, since the likeliest cause is
     /// that the model lacks the feature.
     pub fn unconfirmed(&self, f: Feature) -> crate::Error {
+        // The Tiny 3 reports tracking as off (and ignores a new human-tracking
+        // mode) while nobody is in view, so an empty room looks like a failure.
+        let hint = match (self.family, f) {
+            (Family::Tiny3, Feature::Tracking(_)) => {
+                " (the Tiny 3 only shows a tracking mode while someone is in view)"
+            }
+            _ => "",
+        };
         match self.support(f) {
             Support::Verified => crate::Error::Config(format!(
-                "the {} did not confirm the {} change; saved intent will be retried by tiny-guard",
+                "the {} did not confirm the {} change{hint}; saved intent will be retried by \
+                 tiny-guard",
                 self.name,
                 f.label()
             )),

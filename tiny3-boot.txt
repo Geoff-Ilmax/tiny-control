@@ -1,0 +1,17 @@
+probe boot on the OBSBOT Tiny 3 (read-only):
+  AI_GET_GIM_BOOT_POS 0x3884: 38 bytes
+    00 00 00 00 00 e2 7a fc c0 67 66 46 40 00 00 00 00 00 00 80 3f 00 00 00 3f 00 00 00 3f 00 00 80 3f 00 00 80 3f 00
+  AI_GET_BOOT_PRESETS_ACTIONS 0x3E84: 40 bytes
+    0b 05 01 01 00 00 01 01 09 4a 01 01 00 00 48 0d 00 00 00 00 ff ff ff ff 00 ff 00 80 00 80 00 1c 1c ff ff ff ff ff ff ff
+  AI_GET_INITIAL_POSITION_OPA 0x1C44: no reply from camera for AI_GET_INITIAL_POSITION_OPA 0x1C44
+  CAM_GET_BOOT_STATE 0x0382: no reply from camera for CAM_GET_BOOT_STATE 0x0382
+  AI_GET_PRESETS_ACTIONS 0x3DC4 slot 1: 40 bytes
+    0b 05 01 01 00 00 01 01 09 4a 01 01 00 00 48 0d 00 00 00 00 ff ff ff ff 00 ff 00 80 00 80 00 1c 1c ff ff ff ff ff ff ff
+  AI_GET_PRESET_OPA 0x1D04 slot 1: no reply from camera for AI_GET_PRESET_OPA 0x1D04 slot 1
+  AI_GET_PRESETS_ACTIONS 0x3DC4 slot 2: no reply from camera for AI_GET_PRESETS_ACTIONS 0x3DC4 slot 2
+  AI_GET_PRESET_OPA 0x1D04 slot 2: no reply from camera for AI_GET_PRESET_OPA 0x1D04 slot 2
+  AI_GET_PRESETS_ACTIONS 0x3DC4 slot 3: no reply from camera for AI_GET_PRESETS_ACTIONS 0x3DC4 slot 3
+  AI_GET_PRESET_OPA 0x1D04 slot 3: no reply from camera for AI_GET_PRESET_OPA 0x1D04 slot 3
+  AI_GET_PRESETS_ACTIONS 0x3DC4 (no slot): no reply from camera for AI_GET_PRESETS_ACTIONS
+  preset entries: no reply from camera for on-camera preset list
+  current: tracking group, awake
