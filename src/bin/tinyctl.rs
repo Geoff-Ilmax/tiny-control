@@ -38,7 +38,7 @@ CAMERAS
 POWER
     sleep                 Put the camera to sleep (LED off, gimbal parks)
     wake                  Wake the camera (LED on, gimbal lifts)
-    auto                  Wake during video or microphone use; release when idle
+    auto                  Stop auto-sleep during video or microphone use (does not wake)
     toggle                Sleep if awake, wake if asleep
 
 INFO
